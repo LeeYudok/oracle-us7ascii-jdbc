@@ -9,10 +9,10 @@ import java.util.Calendar;
 import java.util.Map;
 
 /**
- * US7ASCII Oracle DB에서 EUC-KR 한글 처리를 위한 ResultSet 래퍼.
+ * US7ASCII Oracle DB의 문자열을 접속별 문자셋으로 변환하는 ResultSet 래퍼.
  *
- * <p>DB에서 조회된 문자열(ISO-8859-1로 인식됨)을 {@link CharsetUtils#toApp(String)}으로
- * EUC-KR 한글 문자열로 역변환하여 애플리케이션에 반환한다.</p>
+ * <p>DB에서 조회된 문자열(ISO-8859-1로 인식됨)을 {@link CharsetCodec#toApp(String)}으로
+ * DB 문자셋으로 역변환하여 애플리케이션에 반환한다.</p>
  *
  * <h3>변환 대상 메서드</h3>
  * <ul>
@@ -25,8 +25,8 @@ import java.util.Map;
  * </ul>
  *
  * @author 덕삼이
- * @see CharsetUtils#toApp(String)
- * @see CharsetUtils#toDb(String)
+ * @see CharsetCodec#toApp(String)
+ * @see CharsetCodec#toDb(String)
  */
 public class CharsetResultSet implements ResultSet {
 
@@ -36,13 +36,21 @@ public class CharsetResultSet implements ResultSet {
     /** 이 ResultSet을 생성한 래핑된 Statement (null이면 delegate에서 가져옴) */
     private final Statement wrappedStatement;
 
+    /** 문자셋 변환기 */
+    private final CharsetCodec codec;
+
+    /** 컬럼 번호별 유니코드(NVARCHAR2 등) 여부 */
+    private final Map<Integer, Boolean> nationalColumns = new java.util.HashMap<Integer, Boolean>();
+
+    private ResultSetMetaData metaData;
+
     /**
      * 래퍼 ResultSet을 생성한다.
      *
      * @param delegate 실제 Oracle JDBC ResultSet
      */
     public CharsetResultSet(ResultSet delegate) {
-        this(delegate, null);
+        this(delegate, null, CharsetCodec.getDefault());
     }
 
     /**
@@ -52,6 +60,16 @@ public class CharsetResultSet implements ResultSet {
      * @param wrappedStatement 래핑된 Statement (getStatement() 시 반환)
      */
     public CharsetResultSet(ResultSet delegate, Statement wrappedStatement) {
+        this(delegate, wrappedStatement, CharsetCodec.getDefault());
+    }
+
+    /**
+     * @param delegate 실제 Oracle JDBC ResultSet
+     * @param wrappedStatement 래핑된 Statement
+     * @param codec 문자셋 변환기
+     */
+    public CharsetResultSet(ResultSet delegate, Statement wrappedStatement, CharsetCodec codec) {
+        this.codec = codec;
         this.delegate = delegate;
         this.wrappedStatement = wrappedStatement;
     }
@@ -73,7 +91,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public String getString(int columnIndex) throws SQLException {
-        return CharsetUtils.toApp(delegate.getString(columnIndex));
+        return convert(columnIndex, delegate.getString(columnIndex));
     }
 
     @Override
@@ -153,7 +171,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public String getString(String columnLabel) throws SQLException {
-        return CharsetUtils.toApp(delegate.getString(columnLabel));
+        return convert(columnLabel, delegate.getString(columnLabel));
     }
 
     @Override
@@ -253,20 +271,12 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public Object getObject(int columnIndex) throws SQLException {
-        Object obj = delegate.getObject(columnIndex);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(columnIndex, delegate.getObject(columnIndex));
     }
 
     @Override
     public Object getObject(String columnLabel) throws SQLException {
-        Object obj = delegate.getObject(columnLabel);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(columnLabel, delegate.getObject(columnLabel));
     }
 
     @Override
@@ -276,16 +286,14 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public Reader getCharacterStream(int columnIndex) throws SQLException {
-        String raw = delegate.getString(columnIndex);
-        if (raw == null) return null;
-        return new java.io.StringReader(CharsetUtils.toApp(raw));
+        String text = getString(columnIndex);
+        return text == null ? null : new java.io.StringReader(text);
     }
 
     @Override
     public Reader getCharacterStream(String columnLabel) throws SQLException {
-        String raw = delegate.getString(columnLabel);
-        if (raw == null) return null;
-        return new java.io.StringReader(CharsetUtils.toApp(raw));
+        String text = getString(columnLabel);
+        return text == null ? null : new java.io.StringReader(text);
     }
 
     @Override
@@ -450,7 +458,13 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateString(int columnIndex, String x) throws SQLException {
-        delegate.updateString(columnIndex, CharsetUtils.toDb(x));
+        if (x == null) {
+            delegate.updateNull(columnIndex);
+        } else if (isNational(columnIndex)) {
+            delegate.updateNString(columnIndex, x);
+        } else {
+            updateRaw(columnIndex, codec.encode(x));
+        }
     }
 
     @Override
@@ -485,13 +499,13 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateCharacterStream(int columnIndex, Reader x, int length) throws SQLException {
-        delegate.updateCharacterStream(columnIndex, x, length);
+        updateString(columnIndex, x == null ? null : CharsetCodec.readAll(x, length));
     }
 
     @Override
     public void updateObject(int columnIndex, Object x, int scaleOrLength) throws SQLException {
         if (x instanceof String) {
-            delegate.updateObject(columnIndex, CharsetUtils.toDb((String) x), scaleOrLength);
+            updateString(columnIndex, (String) x);
         } else {
             delegate.updateObject(columnIndex, x, scaleOrLength);
         }
@@ -500,7 +514,7 @@ public class CharsetResultSet implements ResultSet {
     @Override
     public void updateObject(int columnIndex, Object x) throws SQLException {
         if (x instanceof String) {
-            delegate.updateObject(columnIndex, CharsetUtils.toDb((String) x));
+            updateString(columnIndex, (String) x);
         } else {
             delegate.updateObject(columnIndex, x);
         }
@@ -553,7 +567,13 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateString(String columnLabel, String x) throws SQLException {
-        delegate.updateString(columnLabel, CharsetUtils.toDb(x));
+        if (x == null) {
+            delegate.updateNull(columnLabel);
+        } else if (isNational(columnLabel)) {
+            delegate.updateNString(columnLabel, x);
+        } else {
+            updateRaw(delegate.findColumn(columnLabel), codec.encode(x));
+        }
     }
 
     @Override
@@ -588,13 +608,13 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateCharacterStream(String columnLabel, Reader reader, int length) throws SQLException {
-        delegate.updateCharacterStream(columnLabel, reader, length);
+        updateString(columnLabel, reader == null ? null : CharsetCodec.readAll(reader, length));
     }
 
     @Override
     public void updateObject(String columnLabel, Object x, int scaleOrLength) throws SQLException {
         if (x instanceof String) {
-            delegate.updateObject(columnLabel, CharsetUtils.toDb((String) x), scaleOrLength);
+            updateString(columnLabel, (String) x);
         } else {
             delegate.updateObject(columnLabel, x, scaleOrLength);
         }
@@ -603,7 +623,7 @@ public class CharsetResultSet implements ResultSet {
     @Override
     public void updateObject(String columnLabel, Object x) throws SQLException {
         if (x instanceof String) {
-            delegate.updateObject(columnLabel, CharsetUtils.toDb((String) x));
+            updateString(columnLabel, (String) x);
         } else {
             delegate.updateObject(columnLabel, x);
         }
@@ -650,16 +670,12 @@ public class CharsetResultSet implements ResultSet {
             return wrappedStatement;
         }
         // fallback: 래핑된 Statement 참조 없으면 CharsetStatement로 감싸서 반환
-        return new CharsetStatement(delegate.getStatement());
+        return new CharsetStatement(delegate.getStatement(), null, codec);
     }
 
     @Override
     public Object getObject(int columnIndex, Map<String, Class<?>> map) throws SQLException {
-        Object obj = delegate.getObject(columnIndex, map);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(columnIndex, delegate.getObject(columnIndex, map));
     }
 
     @Override
@@ -674,8 +690,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public Clob getClob(int columnIndex) throws SQLException {
-        Clob clob = delegate.getClob(columnIndex);
-        return clob == null ? null : new CharsetClob(clob);
+        return convert(columnIndex, delegate.getClob(columnIndex));
     }
 
     @Override
@@ -685,11 +700,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public Object getObject(String columnLabel, Map<String, Class<?>> map) throws SQLException {
-        Object obj = delegate.getObject(columnLabel, map);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(columnLabel, delegate.getObject(columnLabel, map));
     }
 
     @Override
@@ -704,8 +715,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public Clob getClob(String columnLabel) throws SQLException {
-        Clob clob = delegate.getClob(columnLabel);
-        return clob == null ? null : new CharsetClob(clob);
+        return convert(columnLabel, delegate.getClob(columnLabel));
     }
 
     @Override
@@ -775,12 +785,12 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateClob(int columnIndex, Clob x) throws SQLException {
-        delegate.updateClob(columnIndex, x);
+        updateString(columnIndex, x == null ? null : CharsetCodec.readAll(x.getCharacterStream(), -1));
     }
 
     @Override
     public void updateClob(String columnLabel, Clob x) throws SQLException {
-        delegate.updateClob(columnLabel, x);
+        updateString(columnLabel, x == null ? null : CharsetCodec.readAll(x.getCharacterStream(), -1));
     }
 
     @Override
@@ -825,12 +835,12 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateNString(int columnIndex, String nString) throws SQLException {
-        delegate.updateNString(columnIndex, CharsetUtils.toDb(nString));
+        updateString(columnIndex, nString);
     }
 
     @Override
     public void updateNString(String columnLabel, String nString) throws SQLException {
-        delegate.updateNString(columnLabel, CharsetUtils.toDb(nString));
+        updateString(columnLabel, nString);
     }
 
     @Override
@@ -875,12 +885,12 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public String getNString(int columnIndex) throws SQLException {
-        return CharsetUtils.toApp(delegate.getNString(columnIndex));
+        return convert(columnIndex, delegate.getNString(columnIndex));
     }
 
     @Override
     public String getNString(String columnLabel) throws SQLException {
-        return CharsetUtils.toApp(delegate.getNString(columnLabel));
+        return convert(columnLabel, delegate.getNString(columnLabel));
     }
 
     @Override
@@ -915,7 +925,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateCharacterStream(int columnIndex, Reader x, long length) throws SQLException {
-        delegate.updateCharacterStream(columnIndex, x, length);
+        updateString(columnIndex, x == null ? null : CharsetCodec.readAll(x, length));
     }
 
     @Override
@@ -930,7 +940,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateCharacterStream(String columnLabel, Reader reader, long length) throws SQLException {
-        delegate.updateCharacterStream(columnLabel, reader, length);
+        updateString(columnLabel, reader == null ? null : CharsetCodec.readAll(reader, length));
     }
 
     @Override
@@ -945,12 +955,12 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateClob(int columnIndex, Reader reader, long length) throws SQLException {
-        delegate.updateClob(columnIndex, reader, length);
+        updateString(columnIndex, reader == null ? null : CharsetCodec.readAll(reader, length));
     }
 
     @Override
     public void updateClob(String columnLabel, Reader reader, long length) throws SQLException {
-        delegate.updateClob(columnLabel, reader, length);
+        updateString(columnLabel, reader == null ? null : CharsetCodec.readAll(reader, length));
     }
 
     @Override
@@ -985,7 +995,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateCharacterStream(int columnIndex, Reader x) throws SQLException {
-        delegate.updateCharacterStream(columnIndex, x);
+        updateString(columnIndex, x == null ? null : CharsetCodec.readAll(x, -1));
     }
 
     @Override
@@ -1000,7 +1010,7 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateCharacterStream(String columnLabel, Reader reader) throws SQLException {
-        delegate.updateCharacterStream(columnLabel, reader);
+        updateString(columnLabel, reader == null ? null : CharsetCodec.readAll(reader, -1));
     }
 
     @Override
@@ -1015,12 +1025,12 @@ public class CharsetResultSet implements ResultSet {
 
     @Override
     public void updateClob(int columnIndex, Reader reader) throws SQLException {
-        delegate.updateClob(columnIndex, reader);
+        updateString(columnIndex, reader == null ? null : CharsetCodec.readAll(reader, -1));
     }
 
     @Override
     public void updateClob(String columnLabel, Reader reader) throws SQLException {
-        delegate.updateClob(columnLabel, reader);
+        updateString(columnLabel, reader == null ? null : CharsetCodec.readAll(reader, -1));
     }
 
     @Override
@@ -1036,21 +1046,13 @@ public class CharsetResultSet implements ResultSet {
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getObject(int columnIndex, Class<T> type) throws SQLException {
-        T obj = delegate.getObject(columnIndex, type);
-        if (obj instanceof String) {
-            return (T) CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(columnIndex, delegate.getObject(columnIndex, type));
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getObject(String columnLabel, Class<T> type) throws SQLException {
-        T obj = delegate.getObject(columnLabel, type);
-        if (obj instanceof String) {
-            return (T) CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(columnLabel, delegate.getObject(columnLabel, type));
     }
 
     @Override
@@ -1070,4 +1072,69 @@ public class CharsetResultSet implements ResultSet {
         return delegate.isWrapperFor(iface);
     }
 
+    /** 컬럼 형식은 결과마다 바뀌지 않아 한 번만 물어본다. */
+    private boolean isNational(int columnIndex) throws SQLException {
+        Boolean known = nationalColumns.get(columnIndex);
+        if (known == null) {
+            if (metaData == null) {
+                metaData = delegate.getMetaData();
+            }
+            known = CharsetCodec.isNationalColumn(metaData, columnIndex);
+            nationalColumns.put(columnIndex, known);
+        }
+        return known;
+    }
+
+    private boolean isNational(String columnLabel) throws SQLException {
+        return isNational(delegate.findColumn(columnLabel));
+    }
+
+    private <T> T convert(int columnIndex, T value) throws SQLException {
+        if (!isText(value) || isNational(columnIndex)) {
+            return value;
+        }
+        return value instanceof String && CharsetCodec.isLost((String) value)
+                ? recover(columnIndex, value) : convert(value);
+    }
+
+    private <T> T convert(String columnLabel, T value) throws SQLException {
+        return isText(value) ? convert(delegate.findColumn(columnLabel), value) : value;
+    }
+
+    /**
+     * 바이트를 그대로 저장한다. ojdbc6은 결과집합 수정에서 문자열과 스트림을 7비트로 잘라
+     * 문자 컬럼에는 이미 인코딩된 값이라고 알리는 {@code oracle.sql.CHAR}를 쓴다.
+     */
+    private void updateRaw(int columnIndex, byte[] bytes) throws SQLException {
+        if (metaData != null && metaData.getColumnType(columnIndex) == Types.CLOB) {
+            delegate.updateAsciiStream(columnIndex, new java.io.ByteArrayInputStream(bytes), bytes.length);
+            return;
+        }
+        try {
+            delegate.updateObject(columnIndex, new oracle.sql.CHAR(bytes,
+                    oracle.sql.CharacterSet.make(oracle.sql.CharacterSet.US7ASCII_CHARSET)));
+        } catch (LinkageError e) {
+            throw new SQLException("Oracle JDBC 드라이버(ojdbc)를 이 JAR와 같은 폴더에 넣는다.", e);
+        }
+    }
+
+    /** 문자열로는 잃은 값을 바이트로 다시 읽는다. */
+    @SuppressWarnings("unchecked")
+    private <T> T recover(int columnIndex, T value) throws SQLException {
+        if (metaData != null && metaData.getColumnType(columnIndex) == Types.CLOB) {
+            Clob clob = delegate.getClob(columnIndex);
+            return clob == null ? null : (T) new CharsetClob(clob, codec).getSubString(1, Integer.MAX_VALUE);
+        }
+        byte[] bytes = delegate.getBytes(columnIndex);
+        return bytes == null ? convert(value) : (T) codec.decode(bytes);
+    }
+
+    private static boolean isText(Object value) {
+        return value instanceof String || value instanceof Clob;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T convert(T value) {
+        return value instanceof String ? (T) codec.toApp((String) value) : (T) new CharsetClob((Clob) value, codec);
+    }
 }

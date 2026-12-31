@@ -8,20 +8,20 @@ import java.sql.*;
 import java.util.Calendar;
 
 /**
- * US7ASCII Oracle DB에서 EUC-KR 한글 처리를 위한 PreparedStatement 래퍼.
+ * US7ASCII Oracle DB의 문자열을 접속별 문자셋으로 변환하는 PreparedStatement 래퍼.
  *
  * <p>파라미터 바인딩 시 Oracle JDBC의 캐릭터셋 변환을 우회하여 한글을 안전하게 전송한다.</p>
  *
  * <h3>핵심 우회 기법</h3>
  * <ul>
- *   <li>{@link #setString(int, String)} — {@code setAsciiStream()}을 사용하여 EUC-KR raw bytes를
+ *   <li>{@link #setString(int, String)} — {@code setAsciiStream()}을 사용하여 DB 문자셋 바이트를
  *       "ASCII 스트림"으로 위장해 전송. Oracle JDBC의 캐릭터셋 변환을 완전히 우회함.</li>
- *   <li>{@link #setObject(int, Object)} / {@link #setNString(int, String)} —
- *       {@link CharsetUtils#toDb(String)}로 ISO-8859-1 바이트 표현으로 변환 후 전달.</li>
+ *   <li>{@link #setObject(int, Object)} — 문자열이면 {@code setString()}과 같은 방식으로 전송.</li>
+ *   <li>{@link #setNString(int, String)} — NVARCHAR2용이라 변환하지 않는다.</li>
  * </ul>
  *
  * @author 덕삼이
- * @see CharsetUtils#toDb(String)
+ * @see CharsetCodec#toDb(String)
  */
 public class CharsetPreparedStatement extends CharsetStatement implements PreparedStatement {
 
@@ -29,33 +29,12 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     private final PreparedStatement delegatePs;
 
     /**
-     * Reader의 전체 내용을 문자열로 읽어들인다.
-     *
-     * @param reader 읽을 Reader
-     * @return 전체 내용 문자열
-     * @throws SQLException 읽기 실패 시
-     */
-    private static String readAll(java.io.Reader reader) throws SQLException {
-        try {
-            StringBuilder sb = new StringBuilder();
-            char[] buf = new char[4096];
-            int len;
-            while ((len = reader.read(buf)) != -1) {
-                sb.append(buf, 0, len);
-            }
-            return sb.toString();
-        } catch (java.io.IOException e) {
-            throw new SQLException("Reader 읽기 실패", e);
-        }
-    }
-
-    /**
      * 래퍼 PreparedStatement를 생성한다.
      *
      * @param delegate 실제 Oracle JDBC PreparedStatement
      */
     public CharsetPreparedStatement(PreparedStatement delegate) {
-        this(delegate, null);
+        this(delegate, null, CharsetCodec.getDefault());
     }
 
     /**
@@ -65,13 +44,23 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
      * @param wrappedConnection 래핑된 Connection
      */
     public CharsetPreparedStatement(PreparedStatement delegate, java.sql.Connection wrappedConnection) {
-        super(delegate, wrappedConnection);
+        this(delegate, wrappedConnection, CharsetCodec.getDefault());
+    }
+
+    /**
+     * @param delegate 실제 Oracle JDBC PreparedStatement
+     * @param wrappedConnection 래핑된 Connection
+     * @param codec 문자셋 변환기
+     */
+    public CharsetPreparedStatement(PreparedStatement delegate, java.sql.Connection wrappedConnection,
+            CharsetCodec codec) {
+        super(delegate, wrappedConnection, codec);
         this.delegatePs = delegate;
     }
 
     @Override
     public ResultSet executeQuery() throws SQLException {
-        return new CharsetResultSet(delegatePs.executeQuery(), this);
+        return new CharsetResultSet(delegatePs.executeQuery(), this, codec);
     }
 
     @Override
@@ -125,10 +114,10 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     }
 
     /**
-     * 문자열 파라미터를 EUC-KR raw bytes로 변환하여 {@code setAsciiStream()}으로 전송한다.
+     * 문자열 파라미터를 DB 문자셋 바이트로 변환하여 {@code setAsciiStream()}으로 전송한다.
      *
      * <p>Oracle JDBC의 {@code setString()}은 클라이언트 캐릭터셋(US7ASCII)에 맞춰
-     * 변환을 시도하여 한글이 손상된다. 이를 우회하기 위해 EUC-KR 바이트를
+     * 변환을 시도하여 한글이 손상된다. 이를 우회하기 위해 DB 문자셋 바이트를
      * ASCII 스트림으로 위장하여 raw bytes 그대로 DB에 전달한다.</p>
      *
      * @param parameterIndex 파라미터 인덱스 (1부터 시작)
@@ -140,12 +129,8 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
         if (x == null) {
             delegatePs.setNull(parameterIndex, Types.VARCHAR);
         } else {
-            try {
-                byte[] bytes = x.getBytes("EUC-KR");
-                delegatePs.setAsciiStream(parameterIndex, new java.io.ByteArrayInputStream(bytes), bytes.length);
-            } catch (java.io.UnsupportedEncodingException e) {
-                throw new SQLException("Encoding error", e);
-            }
+            byte[] bytes = codec.encode(x);
+            delegatePs.setAsciiStream(parameterIndex, new java.io.ByteArrayInputStream(bytes), bytes.length);
         }
     }
 
@@ -191,8 +176,12 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
-        if (x instanceof String) {
-            delegatePs.setObject(parameterIndex, CharsetUtils.toDb((String) x), targetSqlType);
+        if (x instanceof String && CharsetCodec.isNationalType(targetSqlType)) {
+            delegatePs.setNString(parameterIndex, (String) x);
+        } else if (x instanceof String && isCharacterType(targetSqlType)) {
+            setString(parameterIndex, (String) x);
+        } else if (x instanceof CharsetClob) {
+            setClob(parameterIndex, (Clob) x);
         } else {
             delegatePs.setObject(parameterIndex, x, targetSqlType);
         }
@@ -201,7 +190,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setObject(int parameterIndex, Object x) throws SQLException {
         if (x instanceof String) {
-            delegatePs.setObject(parameterIndex, CharsetUtils.toDb((String) x));
+            setString(parameterIndex, (String) x);
+        } else if (x instanceof CharsetClob) {
+            setClob(parameterIndex, (Clob) x);
         } else {
             delegatePs.setObject(parameterIndex, x);
         }
@@ -220,10 +211,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setCharacterStream(int parameterIndex, Reader reader, int length) throws SQLException {
         if (reader == null) {
-            delegatePs.setNull(parameterIndex, java.sql.Types.CLOB);
+            delegatePs.setNull(parameterIndex, Types.CLOB);
         } else {
-            String text = readAll(reader);
-            setString(parameterIndex, text);
+            setString(parameterIndex, CharsetCodec.readAll(reader, length));
         }
     }
 
@@ -240,10 +230,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setClob(int parameterIndex, Clob x) throws SQLException {
         if (x == null) {
-            delegatePs.setNull(parameterIndex, java.sql.Types.CLOB);
+            delegatePs.setNull(parameterIndex, Types.CLOB);
         } else {
-            String text = x.getSubString(1, (int) x.length());
-            setString(parameterIndex, text);
+            setString(parameterIndex, CharsetCodec.readAll(x.getCharacterStream(), -1));
         }
     }
 
@@ -292,7 +281,7 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
         if (value == null) {
             delegatePs.setNull(parameterIndex, Types.NVARCHAR);
         } else {
-            delegatePs.setNString(parameterIndex, CharsetUtils.toDb(value));
+            delegatePs.setNString(parameterIndex, value);
         }
     }
 
@@ -309,10 +298,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setClob(int parameterIndex, Reader reader, long length) throws SQLException {
         if (reader == null) {
-            delegatePs.setNull(parameterIndex, java.sql.Types.CLOB);
+            delegatePs.setNull(parameterIndex, Types.CLOB);
         } else {
-            String text = readAll(reader);
-            setString(parameterIndex, text);
+            setString(parameterIndex, CharsetCodec.readAll(reader, length));
         }
     }
 
@@ -333,8 +321,12 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
-        if (x instanceof String) {
-            delegatePs.setObject(parameterIndex, CharsetUtils.toDb((String) x), targetSqlType, scaleOrLength);
+        if (x instanceof String && CharsetCodec.isNationalType(targetSqlType)) {
+            delegatePs.setNString(parameterIndex, (String) x);
+        } else if (x instanceof String && isCharacterType(targetSqlType)) {
+            setString(parameterIndex, (String) x);
+        } else if (x instanceof CharsetClob) {
+            setClob(parameterIndex, (Clob) x);
         } else {
             delegatePs.setObject(parameterIndex, x, targetSqlType, scaleOrLength);
         }
@@ -353,10 +345,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setCharacterStream(int parameterIndex, Reader reader, long length) throws SQLException {
         if (reader == null) {
-            delegatePs.setNull(parameterIndex, java.sql.Types.CLOB);
+            delegatePs.setNull(parameterIndex, Types.CLOB);
         } else {
-            String text = readAll(reader);
-            setString(parameterIndex, text);
+            setString(parameterIndex, CharsetCodec.readAll(reader, length));
         }
     }
 
@@ -373,10 +364,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setCharacterStream(int parameterIndex, Reader reader) throws SQLException {
         if (reader == null) {
-            delegatePs.setNull(parameterIndex, java.sql.Types.CLOB);
+            delegatePs.setNull(parameterIndex, Types.CLOB);
         } else {
-            String text = readAll(reader);
-            setString(parameterIndex, text);
+            setString(parameterIndex, CharsetCodec.readAll(reader, -1));
         }
     }
 
@@ -388,10 +378,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
     @Override
     public void setClob(int parameterIndex, Reader reader) throws SQLException {
         if (reader == null) {
-            delegatePs.setNull(parameterIndex, java.sql.Types.CLOB);
+            delegatePs.setNull(parameterIndex, Types.CLOB);
         } else {
-            String text = readAll(reader);
-            setString(parameterIndex, text);
+            setString(parameterIndex, CharsetCodec.readAll(reader, -1));
         }
     }
 
@@ -410,4 +399,9 @@ public class CharsetPreparedStatement extends CharsetStatement implements Prepar
         return delegatePs.getParameterMetaData();
     }
 
+    /** 문자열로 저장하는 형식인가. 숫자·날짜로 바꾸는 요청은 Oracle에 맡긴다. */
+    static boolean isCharacterType(int sqlType) {
+        return sqlType == Types.VARCHAR || sqlType == Types.CHAR || sqlType == Types.LONGVARCHAR
+                || sqlType == Types.CLOB;
+    }
 }

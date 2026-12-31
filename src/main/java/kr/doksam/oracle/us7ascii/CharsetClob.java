@@ -1,30 +1,38 @@
 package kr.doksam.oracle.us7ascii;
 
-import java.io.*;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.Reader;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.io.Writer;
 import java.sql.Clob;
 import java.sql.NClob;
 import java.sql.SQLException;
 
 /**
- * US7ASCII Oracle DB에서 EUC-KR 한글 처리를 위한 Clob 래퍼.
+ * US7ASCII Oracle DB의 CLOB을 접속별 문자셋으로 변환하는 래퍼.
  *
- * <p>Oracle JDBC가 반환하는 Clob의 문자열 데이터(Oracle US7ASCII 매핑)를
- * {@link CharsetUtils#toApp(String)}으로 EUC-KR 한글로 변환하여 반환한다.</p>
- *
- * <p>변환 대상 메서드:</p>
- * <ul>
- *   <li>{@link #getSubString(long, int)} — 부분 문자열 조회 시 toApp() 적용</li>
- *   <li>{@link #getCharacterStream()} — Reader를 toApp() 변환 Reader로 래핑</li>
- *   <li>{@link #getCharacterStream(long, long)} — 위치 기반 Reader도 동일</li>
- * </ul>
+ * <p>DB는 1바이트를 1글자로 세지만 이 클래스의 위치와 길이는 모두 Java 글자 기준이다.
+ * 그래서 나눠 읽어도 여러 바이트 글자가 중간에서 잘리지 않는다.
+ * 대신 처음 읽을 때 전체 내용을 메모리에 올린다.</p>
  *
  * @author 덕삼이
- * @see CharsetUtils#toApp(String)
+ * @see CharsetCodec
  */
 public class CharsetClob implements NClob {
 
     /** 실제 Oracle JDBC Clob */
     private final Clob delegate;
+
+    /** 문자셋 변환기 */
+    private final CharsetCodec codec;
+
+    /** 변환한 전체 내용. 쓰기 뒤에는 비운다. */
+    private String text;
 
     /**
      * 래퍼 Clob을 생성한다.
@@ -32,98 +40,184 @@ public class CharsetClob implements NClob {
      * @param delegate 실제 Oracle JDBC Clob
      */
     public CharsetClob(Clob delegate) {
+        this(delegate, CharsetCodec.getDefault());
+    }
+
+    /**
+     * @param delegate 실제 Oracle JDBC Clob
+     * @param codec 문자셋 변환기
+     */
+    public CharsetClob(Clob delegate, CharsetCodec codec) {
         this.delegate = delegate;
+        this.codec = codec;
     }
 
-    @Override
-    public long length() throws SQLException {
-        // Oracle에서 반환하는 length는 Oracle 내부 문자 수 (= 바이트 수, US7ASCII)
-        // EUC-KR 한글은 2바이트이므로 실제 Java 문자 수와 다를 수 있지만,
-        // getSubString/getCharacterStream에서 변환하므로 delegate 값을 그대로 사용
-        return delegate.length();
+    private String text() throws SQLException {
+        if (text == null) {
+            long length = delegate.length();
+            if (length > Integer.MAX_VALUE) {
+                throw new SQLException("2GB를 넘는 CLOB은 변환할 수 없다: " + length);
+            }
+            String raw = length == 0 ? "" : delegate.getSubString(1, (int) length);
+            text = raw == null ? "" : CharsetCodec.isLost(raw) ? codec.decode(readBytes()) : codec.toApp(raw);
+        }
+        return text;
     }
 
-    /**
-     * CLOB의 부분 문자열을 EUC-KR로 변환하여 반환한다.
-     *
-     * @param pos 시작 위치 (1부터)
-     * @param length 가져올 길이
-     * @return EUC-KR로 복원된 문자열
-     */
-    @Override
-    public String getSubString(long pos, int length) throws SQLException {
-        String raw = delegate.getSubString(pos, length);
-        return CharsetUtils.toApp(raw);
-    }
-
-    /**
-     * CLOB 전체 내용을 EUC-KR로 변환하는 Reader를 반환한다.
-     */
-    @Override
-    public Reader getCharacterStream() throws SQLException {
-        String raw = delegate.getSubString(1, (int) delegate.length());
-        String converted = CharsetUtils.toApp(raw);
-        return new StringReader(converted);
-    }
-
-    @Override
-    public Reader getCharacterStream(long pos, long length) throws SQLException {
-        String raw = delegate.getSubString(pos, (int) length);
-        String converted = CharsetUtils.toApp(raw);
-        return new StringReader(converted);
-    }
-
-    @Override
-    public InputStream getAsciiStream() throws SQLException {
-        // ASCII 스트림은 EUC-KR 바이트로 변환하여 반환
-        String raw = delegate.getSubString(1, (int) delegate.length());
-        String converted = CharsetUtils.toApp(raw);
-        try {
-            return new ByteArrayInputStream(converted.getBytes("EUC-KR"));
-        } catch (UnsupportedEncodingException e) {
-            throw new SQLException("EUC-KR encoding error", e);
+    private byte[] readBytes() throws SQLException {
+        try (InputStream in = delegate.getAsciiStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            for (int n; (n = in.read(buf)) >= 0; ) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            throw new SQLException("CLOB 읽기 실패", e);
         }
     }
 
     @Override
+    public long length() throws SQLException {
+        return text().length();
+    }
+
+    @Override
+    public String getSubString(long pos, int length) throws SQLException {
+        return slice(pos, length);
+    }
+
+    private String slice(long pos, long length) throws SQLException {
+        if (pos < 1 || length < 0) {
+            throw new SQLException("CLOB 위치 또는 길이가 잘못됐다: " + pos + ", " + length);
+        }
+        String all = text();
+        int from = (int) Math.min(pos - 1, all.length());
+        return all.substring(from, (int) Math.min(from + length, all.length()));
+    }
+
+    @Override
+    public Reader getCharacterStream() throws SQLException {
+        return new StringReader(text());
+    }
+
+    @Override
+    public Reader getCharacterStream(long pos, long length) throws SQLException {
+        return new StringReader(slice(pos, length));
+    }
+
+    /** DB에 저장된 바이트를 그대로 돌려준다. */
+    @Override
+    public InputStream getAsciiStream() throws SQLException {
+        long length = delegate.length();
+        String raw = length == 0 ? "" : delegate.getSubString(1, (int) length);
+        if (CharsetCodec.isLost(raw)) {
+            return new ByteArrayInputStream(readBytes());
+        }
+        return new ByteArrayInputStream(raw == null ? new byte[0] : CharsetCodec.rawBytes(raw));
+    }
+
+    @Override
     public long position(String searchstr, long start) throws SQLException {
-        return delegate.position(CharsetUtils.toDb(searchstr), start);
+        if (start < 1) {
+            throw new SQLException("CLOB 위치가 잘못됐다: " + start);
+        }
+        int at = text().indexOf(searchstr, (int) Math.min(start - 1, Integer.MAX_VALUE));
+        return at < 0 ? -1 : at + 1L;
     }
 
     @Override
     public long position(Clob searchstr, long start) throws SQLException {
-        return delegate.position(searchstr, start);
+        return position(CharsetCodec.readAll(searchstr.getCharacterStream(), -1), start);
     }
 
-    // ── 쓰기 메서드: 앱→DB 방향 변환 ──
-
+    /** {@code pos}부터 덮어쓴다. 글자마다 바이트 수가 달라 뒤쪽 내용까지 다시 쓴다. */
     @Override
     public int setString(long pos, String str) throws SQLException {
-        return delegate.setString(pos, CharsetUtils.toDb(str));
+        String all = text();
+        if (pos < 1 || pos > all.length() + 1L) {
+            throw new SQLException("CLOB 위치가 잘못됐다: " + pos);
+        }
+        int from = (int) pos - 1;
+        int rest = (int) Math.min((long) from + str.length(), all.length());
+        byte[] tail = codec.encode(str + all.substring(rest));
+        long rawPos = (from == all.length() ? delegate.length() : codec.encode(all.substring(0, from)).length) + 1L;
+        text = null;
+        writeRaw(rawPos, tail);
+        if (delegate.length() > rawPos - 1 + tail.length) {
+            delegate.truncate(rawPos - 1 + tail.length);
+        }
+        return str.length();
     }
 
     @Override
     public int setString(long pos, String str, int offset, int len) throws SQLException {
-        return delegate.setString(pos, CharsetUtils.toDb(str), offset, len);
+        return setString(pos, str.substring(offset, offset + len));
     }
 
-    @Override
-    public OutputStream setAsciiStream(long pos) throws SQLException {
-        return delegate.setAsciiStream(pos);
+    private void writeRaw(long rawPos, byte[] bytes) throws SQLException {
+        if (bytes.length == 0) {
+            return;
+        }
+        try {
+            OutputStream out = delegate.setAsciiStream(rawPos);
+            out.write(bytes);
+            out.close();
+        } catch (IOException e) {
+            throw new SQLException("CLOB 쓰기 실패", e);
+        }
     }
 
+    /** DB 문자셋 바이트를 받아 닫을 때 저장한다. */
     @Override
-    public Writer setCharacterStream(long pos) throws SQLException {
-        return delegate.setCharacterStream(pos);
+    public OutputStream setAsciiStream(final long pos) throws SQLException {
+        return new ByteArrayOutputStream() {
+            private boolean closed;
+
+            @Override
+            public void close() throws IOException {
+                if (!closed) {
+                    closed = true;
+                    store(pos, new String(toByteArray(), codec.getCharset()));
+                }
+            }
+        };
+    }
+
+    /** 글자를 받아 닫을 때 저장한다. */
+    @Override
+    public Writer setCharacterStream(final long pos) throws SQLException {
+        return new StringWriter() {
+            private boolean closed;
+
+            @Override
+            public void close() throws IOException {
+                if (!closed) {
+                    closed = true;
+                    store(pos, toString());
+                }
+            }
+        };
+    }
+
+    private void store(long pos, String value) throws IOException {
+        try {
+            setString(pos, value);
+        } catch (SQLException e) {
+            throw new IOException(e);
+        }
     }
 
     @Override
     public void truncate(long len) throws SQLException {
-        delegate.truncate(len);
+        long rawLength = codec.encode(slice(1, len)).length;
+        text = null;
+        delegate.truncate(rawLength);
     }
 
     @Override
     public void free() throws SQLException {
+        text = null;
         delegate.free();
     }
 }

@@ -87,4 +87,27 @@ public class CharsetDriverTest {
         assertNotNull(driver.getParentLogger());
         assertEquals("CharsetDriver", driver.getParentLogger().getName());
     }
+
+    /** Tomcat의 WEB-INF/lib처럼 Oracle 드라이버가 DriverManager에 등록되지 않은 상태 */
+    @Test
+    public void 등록되지_않은_Oracle_드라이버도_불러온다() throws Exception {
+        java.net.URL[] jars = {
+                CharsetDriver.class.getProtectionDomain().getCodeSource().getLocation(),
+                Class.forName("oracle.jdbc.OracleDriver").getProtectionDomain().getCodeSource().getLocation()};
+        try (java.net.URLClassLoader isolated =
+                new java.net.URLClassLoader(jars, ClassLoader.getSystemClassLoader().getParent())) {
+            java.sql.Driver driver = (java.sql.Driver) Class
+                    .forName(CharsetDriver.class.getName(), true, isolated).newInstance();
+            java.util.Properties info = new java.util.Properties();
+            info.setProperty("user", "u");
+            info.setProperty("password", "p");
+            try {
+                driver.connect("jdbc:oracle:us7ascii:thin:@127.0.0.1:1:X", info);
+                fail("열리지 않은 포트");
+            } catch (java.sql.SQLException e) {
+                assertTrue(e.toString(), e.getClass().getName().startsWith("java.sql.SQLRecoverable")
+                        || String.valueOf(e.getMessage()).contains("ORA-"));
+            }
+        }
+    }
 }

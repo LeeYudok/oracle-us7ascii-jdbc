@@ -9,7 +9,7 @@ import java.util.Calendar;
 import java.util.Map;
 
 /**
- * US7ASCII Oracle DB에서 EUC-KR 한글 처리를 위한 CallableStatement 래퍼.
+ * US7ASCII Oracle DB의 문자열을 접속별 문자셋으로 변환하는 CallableStatement 래퍼.
  *
  * <p>Stored Procedure/Function 호출 시 IN/OUT 파라미터의 한글 인코딩을 자동 변환한다.</p>
  *
@@ -18,26 +18,29 @@ import java.util.Map;
  *   <li><b>IN 파라미터</b> (앱→DB): 인덱스 기반은 부모 클래스({@link CharsetPreparedStatement})에서 처리,
  *       이름 기반({@code setString(String, String)})은 이 클래스에서 {@code setAsciiStream} 우회</li>
  *   <li><b>OUT 파라미터</b> (DB→앱): {@code getString}, {@code getNString}, {@code getObject} 등에서
- *       {@link CharsetUtils#toApp(String)}으로 ISO-8859-1 → EUC-KR 역변환</li>
+ *       {@link CharsetCodec#toApp(String)}으로 DB 문자셋으로 역변환</li>
  * </ul>
  *
  * <h3>사용 예시</h3>
  * <pre>
  * CallableStatement cstmt = conn.prepareCall("{call my_proc(?, ?)}");
- * cstmt.setString(1, "한글입력");              // 자동 EUC-KR raw bytes 전송
+ * cstmt.setString(1, "한글입력");              // 자동 DB 문자셋 바이트 전송
  * cstmt.registerOutParameter(2, Types.VARCHAR);
  * cstmt.execute();
- * String result = cstmt.getString(2);          // 자동 EUC-KR 역변환
+ * String result = cstmt.getString(2);          // 자동 역변환
  * </pre>
  *
  * @author 덕삼이
  * @see CharsetPreparedStatement
- * @see CharsetUtils
+ * @see CharsetCodec
  */
 public class CharsetCallableStatement extends CharsetPreparedStatement implements CallableStatement {
 
     /** 실제 Oracle JDBC CallableStatement */
     private final CallableStatement delegateCs;
+
+    /** OUT 파라미터(번호 또는 이름)가 유니코드 형식인지 */
+    private final Map<Object, Boolean> nationalOut = new java.util.HashMap<Object, Boolean>();
 
     /**
      * 래퍼 CallableStatement를 생성한다.
@@ -45,7 +48,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
      * @param delegate 실제 Oracle JDBC CallableStatement
      */
     public CharsetCallableStatement(CallableStatement delegate) {
-        this(delegate, null);
+        this(delegate, null, CharsetCodec.getDefault());
     }
 
     /**
@@ -55,7 +58,17 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
      * @param wrappedConnection 래핑된 Connection
      */
     public CharsetCallableStatement(CallableStatement delegate, java.sql.Connection wrappedConnection) {
-        super(delegate, wrappedConnection);
+        this(delegate, wrappedConnection, CharsetCodec.getDefault());
+    }
+
+    /**
+     * @param delegate 실제 Oracle JDBC CallableStatement
+     * @param wrappedConnection 래핑된 Connection
+     * @param codec 문자셋 변환기
+     */
+    public CharsetCallableStatement(CallableStatement delegate, java.sql.Connection wrappedConnection,
+            CharsetCodec codec) {
+        super(delegate, wrappedConnection, codec);
         this.delegateCs = delegate;
     }
 
@@ -63,31 +76,37 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void registerOutParameter(int parameterIndex, int sqlType) throws SQLException {
+        nationalOut.put(parameterIndex, CharsetCodec.isNationalType(sqlType));
         delegateCs.registerOutParameter(parameterIndex, sqlType);
     }
 
     @Override
     public void registerOutParameter(int parameterIndex, int sqlType, int scale) throws SQLException {
+        nationalOut.put(parameterIndex, CharsetCodec.isNationalType(sqlType));
         delegateCs.registerOutParameter(parameterIndex, sqlType, scale);
     }
 
     @Override
     public void registerOutParameter(int parameterIndex, int sqlType, String typeName) throws SQLException {
+        nationalOut.put(parameterIndex, CharsetCodec.isNationalType(sqlType));
         delegateCs.registerOutParameter(parameterIndex, sqlType, typeName);
     }
 
     @Override
     public void registerOutParameter(String parameterName, int sqlType) throws SQLException {
+        nationalOut.put(parameterName, CharsetCodec.isNationalType(sqlType));
         delegateCs.registerOutParameter(parameterName, sqlType);
     }
 
     @Override
     public void registerOutParameter(String parameterName, int sqlType, int scale) throws SQLException {
+        nationalOut.put(parameterName, CharsetCodec.isNationalType(sqlType));
         delegateCs.registerOutParameter(parameterName, sqlType, scale);
     }
 
     @Override
     public void registerOutParameter(String parameterName, int sqlType, String typeName) throws SQLException {
+        nationalOut.put(parameterName, CharsetCodec.isNationalType(sqlType));
         delegateCs.registerOutParameter(parameterName, sqlType, typeName);
     }
 
@@ -98,12 +117,12 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
         return delegateCs.wasNull();
     }
 
-    // ── OUT 파라미터 조회 (인덱스 기반) — 문자열은 toApp()으로 EUC-KR 역변환 ──
+    // ── OUT 파라미터 조회 (인덱스 기반) — 문자열은 toApp()으로 역변환 ──
 
-    /** OUT 파라미터 문자열을 EUC-KR로 역변환하여 반환한다. */
+    /** OUT 파라미터 문자열을 DB 문자셋으로 역변환하여 반환한다. */
     @Override
     public String getString(int parameterIndex) throws SQLException {
-        return CharsetUtils.toApp(delegateCs.getString(parameterIndex));
+        return convert(parameterIndex, delegateCs.getString(parameterIndex));
     }
 
     @Override
@@ -169,11 +188,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Object getObject(int parameterIndex) throws SQLException {
-        Object obj = delegateCs.getObject(parameterIndex);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(parameterIndex, delegateCs.getObject(parameterIndex));
     }
 
     @Override
@@ -183,11 +198,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Object getObject(int parameterIndex, Map<String, Class<?>> map) throws SQLException {
-        Object obj = delegateCs.getObject(parameterIndex, map);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(parameterIndex, delegateCs.getObject(parameterIndex, map));
     }
 
     @Override
@@ -202,8 +213,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Clob getClob(int parameterIndex) throws SQLException {
-        Clob clob = delegateCs.getClob(parameterIndex);
-        return clob == null ? null : new CharsetClob(clob);
+        return convert(parameterIndex, delegateCs.getClob(parameterIndex));
     }
 
     @Override
@@ -248,7 +258,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public String getNString(int parameterIndex) throws SQLException {
-        return CharsetUtils.toApp(delegateCs.getNString(parameterIndex));
+        return delegateCs.getNString(parameterIndex);
     }
 
     @Override
@@ -258,25 +268,22 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Reader getCharacterStream(int parameterIndex) throws SQLException {
-        return delegateCs.getCharacterStream(parameterIndex);
+        String text = getString(parameterIndex);
+        return text == null ? null : new java.io.StringReader(text);
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getObject(int parameterIndex, Class<T> type) throws SQLException {
-        T obj = delegateCs.getObject(parameterIndex, type);
-        if (obj instanceof String) {
-            return (T) CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(parameterIndex, delegateCs.getObject(parameterIndex, type));
     }
 
-    // ── OUT 파라미터 조회 (이름 기반) — 문자열은 toApp()으로 EUC-KR 역변환 ──
+    // ── OUT 파라미터 조회 (이름 기반) — 문자열은 toApp()으로 역변환 ──
 
-    /** OUT 파라미터 문자열을 EUC-KR로 역변환하여 반환한다. */
+    /** OUT 파라미터 문자열을 DB 문자셋으로 역변환하여 반환한다. */
     @Override
     public String getString(String parameterName) throws SQLException {
-        return CharsetUtils.toApp(delegateCs.getString(parameterName));
+        return convert(parameterName, delegateCs.getString(parameterName));
     }
 
     @Override
@@ -336,11 +343,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Object getObject(String parameterName) throws SQLException {
-        Object obj = delegateCs.getObject(parameterName);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(parameterName, delegateCs.getObject(parameterName));
     }
 
     @Override
@@ -350,11 +353,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Object getObject(String parameterName, Map<String, Class<?>> map) throws SQLException {
-        Object obj = delegateCs.getObject(parameterName, map);
-        if (obj instanceof String) {
-            return CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(parameterName, delegateCs.getObject(parameterName, map));
     }
 
     @Override
@@ -369,8 +368,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Clob getClob(String parameterName) throws SQLException {
-        Clob clob = delegateCs.getClob(parameterName);
-        return clob == null ? null : new CharsetClob(clob);
+        return convert(parameterName, delegateCs.getClob(parameterName));
     }
 
     @Override
@@ -415,7 +413,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public String getNString(String parameterName) throws SQLException {
-        return CharsetUtils.toApp(delegateCs.getNString(parameterName));
+        return delegateCs.getNString(parameterName);
     }
 
     @Override
@@ -425,17 +423,14 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public Reader getCharacterStream(String parameterName) throws SQLException {
-        return delegateCs.getCharacterStream(parameterName);
+        String text = getString(parameterName);
+        return text == null ? null : new java.io.StringReader(text);
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getObject(String parameterName, Class<T> type) throws SQLException {
-        T obj = delegateCs.getObject(parameterName, type);
-        if (obj instanceof String) {
-            return (T) CharsetUtils.toApp((String) obj);
-        }
-        return obj;
+        return convert(parameterName, delegateCs.getObject(parameterName, type));
     }
 
     // ── 이름 기반 파라미터 설정 — 문자열은 setAsciiStream 우회 또는 toDb() 변환 ──
@@ -491,7 +486,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
     }
 
     /**
-     * 이름 기반 문자열 파라미터를 EUC-KR raw bytes로 변환하여 {@code setAsciiStream()}으로 전송한다.
+     * 이름 기반 문자열 파라미터를 DB 문자셋 바이트로 변환하여 {@code setAsciiStream()}으로 전송한다.
      *
      * @param parameterName 파라미터 이름
      * @param x 바인딩할 문자열. {@code null}이면 SQL NULL 설정
@@ -502,12 +497,8 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
         if (x == null) {
             delegateCs.setNull(parameterName, Types.VARCHAR);
         } else {
-            try {
-                byte[] bytes = x.getBytes("EUC-KR");
-                delegateCs.setAsciiStream(parameterName, new java.io.ByteArrayInputStream(bytes), bytes.length);
-            } catch (java.io.UnsupportedEncodingException e) {
-                throw new SQLException("Encoding error", e);
-            }
+            byte[] bytes = codec.encode(x);
+            delegateCs.setAsciiStream(parameterName, new java.io.ByteArrayInputStream(bytes), bytes.length);
         }
     }
 
@@ -543,8 +534,12 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setObject(String parameterName, Object x, int targetSqlType, int scale) throws SQLException {
-        if (x instanceof String) {
-            delegateCs.setObject(parameterName, CharsetUtils.toDb((String) x), targetSqlType, scale);
+        if (x instanceof String && CharsetCodec.isNationalType(targetSqlType)) {
+            delegateCs.setNString(parameterName, (String) x);
+        } else if (x instanceof String && isCharacterType(targetSqlType)) {
+            setString(parameterName, (String) x);
+        } else if (x instanceof CharsetClob) {
+            setClob(parameterName, (Clob) x);
         } else {
             delegateCs.setObject(parameterName, x, targetSqlType, scale);
         }
@@ -552,8 +547,12 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setObject(String parameterName, Object x, int targetSqlType) throws SQLException {
-        if (x instanceof String) {
-            delegateCs.setObject(parameterName, CharsetUtils.toDb((String) x), targetSqlType);
+        if (x instanceof String && CharsetCodec.isNationalType(targetSqlType)) {
+            delegateCs.setNString(parameterName, (String) x);
+        } else if (x instanceof String && isCharacterType(targetSqlType)) {
+            setString(parameterName, (String) x);
+        } else if (x instanceof CharsetClob) {
+            setClob(parameterName, (Clob) x);
         } else {
             delegateCs.setObject(parameterName, x, targetSqlType);
         }
@@ -562,7 +561,9 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
     @Override
     public void setObject(String parameterName, Object x) throws SQLException {
         if (x instanceof String) {
-            delegateCs.setObject(parameterName, CharsetUtils.toDb((String) x));
+            setString(parameterName, (String) x);
+        } else if (x instanceof CharsetClob) {
+            setClob(parameterName, (Clob) x);
         } else {
             delegateCs.setObject(parameterName, x);
         }
@@ -570,7 +571,11 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setCharacterStream(String parameterName, Reader reader, int length) throws SQLException {
-        delegateCs.setCharacterStream(parameterName, reader, length);
+        if (reader == null) {
+            delegateCs.setNull(parameterName, Types.CLOB);
+        } else {
+            setString(parameterName, CharsetCodec.readAll(reader, length));
+        }
     }
 
     @Override
@@ -603,7 +608,7 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
         if (value == null) {
             delegateCs.setNull(parameterName, Types.NVARCHAR);
         } else {
-            delegateCs.setNString(parameterName, CharsetUtils.toDb(value));
+            delegateCs.setNString(parameterName, value);
         }
     }
 
@@ -619,7 +624,11 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setClob(String parameterName, Reader reader, long length) throws SQLException {
-        delegateCs.setClob(parameterName, reader, length);
+        if (reader == null) {
+            delegateCs.setNull(parameterName, Types.CLOB);
+        } else {
+            setString(parameterName, CharsetCodec.readAll(reader, length));
+        }
     }
 
     @Override
@@ -644,7 +653,11 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setClob(String parameterName, Clob x) throws SQLException {
-        delegateCs.setClob(parameterName, x);
+        if (x == null) {
+            delegateCs.setNull(parameterName, Types.CLOB);
+        } else {
+            setString(parameterName, CharsetCodec.readAll(x.getCharacterStream(), -1));
+        }
     }
 
     @Override
@@ -659,7 +672,11 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setCharacterStream(String parameterName, Reader reader, long length) throws SQLException {
-        delegateCs.setCharacterStream(parameterName, reader, length);
+        if (reader == null) {
+            delegateCs.setNull(parameterName, Types.CLOB);
+        } else {
+            setString(parameterName, CharsetCodec.readAll(reader, length));
+        }
     }
 
     @Override
@@ -674,7 +691,11 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setCharacterStream(String parameterName, Reader reader) throws SQLException {
-        delegateCs.setCharacterStream(parameterName, reader);
+        if (reader == null) {
+            delegateCs.setNull(parameterName, Types.CLOB);
+        } else {
+            setString(parameterName, CharsetCodec.readAll(reader, -1));
+        }
     }
 
     @Override
@@ -684,7 +705,11 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
 
     @Override
     public void setClob(String parameterName, Reader reader) throws SQLException {
-        delegateCs.setClob(parameterName, reader);
+        if (reader == null) {
+            delegateCs.setNull(parameterName, Types.CLOB);
+        } else {
+            setString(parameterName, CharsetCodec.readAll(reader, -1));
+        }
     }
 
     @Override
@@ -697,4 +722,18 @@ public class CharsetCallableStatement extends CharsetPreparedStatement implement
         delegateCs.setNClob(parameterName, reader);
     }
 
+    /** 문자열과 CLOB만 변환한다. NVARCHAR2, NCLOB으로 등록한 OUT 파라미터는 그대로 둔다. */
+    @SuppressWarnings("unchecked")
+    private <T> T convert(Object parameter, T value) {
+        if (Boolean.TRUE.equals(nationalOut.get(parameter))) {
+            return value;
+        }
+        if (value instanceof String) {
+            return (T) codec.toApp((String) value);
+        }
+        if (value instanceof Clob && !(value instanceof CharsetClob)) {
+            return (T) new CharsetClob((Clob) value, codec);
+        }
+        return value;
+    }
 }

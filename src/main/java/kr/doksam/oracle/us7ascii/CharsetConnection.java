@@ -6,11 +6,11 @@ import java.util.Properties;
 import java.util.concurrent.Executor;
 
 /**
- * US7ASCII Oracle DB에서 EUC-KR 한글 처리를 위한 Connection 래퍼.
+ * US7ASCII Oracle DB의 문자열을 접속별 문자셋으로 변환하는 Connection 래퍼.
  *
  * <p>Statement, PreparedStatement, CallableStatement 생성 시 각각의 래퍼 클래스로 감싸서 반환하며,
  * SQL 문자열이 포함된 메서드({@code prepareStatement}, {@code prepareCall}, {@code nativeSQL})에서는
- * {@link CharsetUtils#toDb(String)}로 인코딩 변환을 적용한다.</p>
+ * {@link CharsetCodec#toDb(String)}로 인코딩 변환을 적용한다.</p>
  *
  * @author 덕삼이
  * @see CharsetStatement
@@ -22,29 +22,41 @@ public class CharsetConnection implements Connection {
     /** 실제 Oracle JDBC Connection */
     private final Connection delegate;
 
+    /** 이 접속의 문자셋 변환기 */
+    private final CharsetCodec codec;
+
     /**
      * 래퍼 Connection을 생성한다.
      *
      * @param delegate 실제 Oracle JDBC Connection
      */
     public CharsetConnection(Connection delegate) {
+        this(delegate, CharsetCodec.getDefault());
+    }
+
+    /**
+     * @param delegate 실제 Oracle JDBC Connection
+     * @param codec DB에 저장된 문자셋의 변환기
+     */
+    public CharsetConnection(Connection delegate, CharsetCodec codec) {
         this.delegate = delegate;
+        this.codec = codec;
     }
 
     /** Statement 생성 시 {@link CharsetStatement}로 래핑하여 반환한다. */
     @Override
     public Statement createStatement() throws SQLException {
-        return new CharsetStatement(delegate.createStatement(), this);
+        return new CharsetStatement(delegate.createStatement(), this, codec);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql) throws SQLException {
-        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql)), this);
+        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql)), this, codec);
     }
 
     @Override
     public CallableStatement prepareCall(String sql) throws SQLException {
-        return new CharsetCallableStatement(delegate.prepareCall(transformForDriver(sql)), this);
+        return new CharsetCallableStatement(delegate.prepareCall(transformForDriver(sql)), this, codec);
     }
 
     @Override
@@ -62,13 +74,8 @@ public class CharsetConnection implements Connection {
      * @param sql 원본 SQL
      * @return 변환된 SQL (한글 리터럴 → UTL_RAW)
      */
-    private String transformForDriver(String sql) {
-        if (sql == null) return null;
-        String trimmed = sql.trim().toUpperCase();
-        if (trimmed.startsWith("COMMENT ON")) {
-            return CharsetUtils.transformCommentOn(sql);
-        }
-        return CharsetUtils.transformSql(sql);
+    private String transformForDriver(String sql) throws SQLException {
+        return codec.transform(sql);
     }
 
     @Override
@@ -148,20 +155,20 @@ public class CharsetConnection implements Connection {
 
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
-        return new CharsetStatement(delegate.createStatement(resultSetType, resultSetConcurrency), this);
+        return new CharsetStatement(delegate.createStatement(resultSetType, resultSetConcurrency), this, codec);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency)
             throws SQLException {
         return new CharsetPreparedStatement(
-                delegate.prepareStatement(transformForDriver(sql), resultSetType, resultSetConcurrency), this);
+                delegate.prepareStatement(transformForDriver(sql), resultSetType, resultSetConcurrency), this, codec);
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
         return new CharsetCallableStatement(
-                delegate.prepareCall(transformForDriver(sql), resultSetType, resultSetConcurrency), this);
+                delegate.prepareCall(transformForDriver(sql), resultSetType, resultSetConcurrency), this, codec);
     }
 
     @Override
@@ -208,41 +215,41 @@ public class CharsetConnection implements Connection {
     public Statement createStatement(int resultSetType, int resultSetConcurrency, int resultSetHoldability)
             throws SQLException {
         return new CharsetStatement(
-                delegate.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability), this);
+                delegate.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability), this, codec);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency,
             int resultSetHoldability) throws SQLException {
         return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), resultSetType,
-                resultSetConcurrency, resultSetHoldability), this);
+                resultSetConcurrency, resultSetHoldability), this, codec);
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency,
             int resultSetHoldability) throws SQLException {
         return new CharsetCallableStatement(
-                delegate.prepareCall(transformForDriver(sql), resultSetType, resultSetConcurrency, resultSetHoldability), this);
+                delegate.prepareCall(transformForDriver(sql), resultSetType, resultSetConcurrency, resultSetHoldability), this, codec);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
-        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), autoGeneratedKeys), this);
+        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), autoGeneratedKeys), this, codec);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException {
-        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), columnIndexes), this);
+        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), columnIndexes), this, codec);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException {
-        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), columnNames), this);
+        return new CharsetPreparedStatement(delegate.prepareStatement(transformForDriver(sql), columnNames), this, codec);
     }
 
     @Override
     public Clob createClob() throws SQLException {
-        return delegate.createClob();
+        return new CharsetClob(delegate.createClob(), codec);
     }
 
     @Override
