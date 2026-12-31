@@ -3,22 +3,21 @@ package kr.doksam.oracle.us7ascii;
 import java.sql.*;
 
 /**
- * US7ASCII Oracle DB에서 EUC-KR 한글 처리를 위한 Statement 래퍼.
+ * US7ASCII Oracle DB의 문자열을 접속별 문자셋으로 변환하는 Statement 래퍼.
  *
  * <p>SQL 문자열이 전달되는 모든 실행 메서드({@code executeQuery}, {@code executeUpdate},
  * {@code execute}, {@code addBatch})에서 한글 리터럴을 자동 변환한다.</p>
  *
  * <h3>변환 전략</h3>
  * <ul>
- *   <li>일반 SQL — {@link CharsetUtils#transformSql(String)}으로 리터럴을 {@code UTL_RAW} 함수 호출로 치환</li>
- *   <li>{@code COMMENT ON} 구문 — {@link CharsetUtils#transformCommentOn(String)}으로 PL/SQL 블록 래핑</li>
+ *   <li>일반 SQL — {@link CharsetCodec#transform(String)}으로 리터럴을 {@code UTL_RAW} 함수 호출로 치환</li>
+ *   <li>{@code COMMENT ON} 구문 — {@link CharsetCodec#transform(String)}으로 PL/SQL 블록 래핑</li>
  * </ul>
  *
  * <p>ResultSet 반환 시 {@link CharsetResultSet}으로 래핑하여 조회 결과의 한글도 자동 복원한다.</p>
  *
  * @author 덕삼이
- * @see CharsetUtils#transformSql(String)
- * @see CharsetUtils#transformCommentOn(String)
+ * @see CharsetCodec#transform(String)
  */
 public class CharsetStatement implements Statement {
 
@@ -28,13 +27,16 @@ public class CharsetStatement implements Statement {
     /** 이 Statement를 생성한 래핑된 Connection (null이면 delegate에서 가져옴) */
     private final Connection wrappedConnection;
 
+    /** 문자셋 변환기 */
+    protected final CharsetCodec codec;
+
     /**
      * 래퍼 Statement를 생성한다.
      *
      * @param delegate 실제 Oracle JDBC Statement
      */
     public CharsetStatement(Statement delegate) {
-        this(delegate, null);
+        this(delegate, null, CharsetCodec.getDefault());
     }
 
     /**
@@ -44,8 +46,18 @@ public class CharsetStatement implements Statement {
      * @param wrappedConnection 래핑된 Connection (getConnection() 시 반환)
      */
     public CharsetStatement(Statement delegate, Connection wrappedConnection) {
+        this(delegate, wrappedConnection, CharsetCodec.getDefault());
+    }
+
+    /**
+     * @param delegate 실제 Oracle JDBC Statement
+     * @param wrappedConnection 래핑된 Connection
+     * @param codec 문자셋 변환기
+     */
+    public CharsetStatement(Statement delegate, Connection wrappedConnection, CharsetCodec codec) {
         this.delegate = delegate;
         this.wrappedConnection = wrappedConnection;
+        this.codec = codec;
     }
 
     /**
@@ -56,19 +68,13 @@ public class CharsetStatement implements Statement {
      * @param sql 원본 SQL
      * @return 변환된 SQL
      */
-    private String transform(String sql) {
-        if (sql == null)
-            return null;
-        String trimmed = sql.trim().toUpperCase();
-        if (trimmed.startsWith("COMMENT ON")) {
-            return CharsetUtils.transformCommentOn(sql);
-        }
-        return CharsetUtils.transformSql(sql);
+    private String transform(String sql) throws SQLException {
+        return codec.transform(sql);
     }
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
-        return new CharsetResultSet(delegate.executeQuery(transform(sql)), this);
+        return new CharsetResultSet(delegate.executeQuery(transform(sql)), this, codec);
     }
 
     @Override
@@ -144,7 +150,7 @@ public class CharsetStatement implements Statement {
     @Override
     public ResultSet getResultSet() throws SQLException {
         ResultSet rs = delegate.getResultSet();
-        return rs == null ? null : new CharsetResultSet(rs, this);
+        return rs == null ? null : new CharsetResultSet(rs, this, codec);
     }
 
     @Override
@@ -208,7 +214,7 @@ public class CharsetStatement implements Statement {
             return wrappedConnection;
         }
         // fallback: 래핑된 Connection 참조 없으면 CharsetConnection으로 감싸서 반환
-        return new CharsetConnection(delegate.getConnection());
+        return new CharsetConnection(delegate.getConnection(), codec);
     }
 
     @Override
@@ -218,7 +224,7 @@ public class CharsetStatement implements Statement {
 
     @Override
     public ResultSet getGeneratedKeys() throws SQLException {
-        return new CharsetResultSet(delegate.getGeneratedKeys(), this);
+        return new CharsetResultSet(delegate.getGeneratedKeys(), this, codec);
     }
 
     @Override

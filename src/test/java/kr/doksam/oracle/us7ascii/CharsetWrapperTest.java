@@ -297,17 +297,15 @@ public class CharsetWrapperTest {
     }
 
     @Test
-    public void preparedStatement_setObject_String이면_toDb_변환() throws SQLException {
+    public void preparedStatement_setObject_String이면_setString과_같이_전송() throws SQLException {
         RecordingHandler h = new RecordingHandler();
         PreparedStatement mockPs = createMock(PreparedStatement.class, h);
 
         CharsetPreparedStatement wrapper = new CharsetPreparedStatement(mockPs);
         wrapper.setObject(1, KOREAN);
 
-        // setObject에 toDb 변환된 값이 전달되어야 함
-        String call = h.findCall("setObject");
-        assertNotNull("setObject 호출", call);
-        assertTrue("toDb 변환값 포함", call.contains(DB_FORM));
+        assertTrue("바이트로 전송", h.hasCalled("setAsciiStream"));
+        assertFalse("setObject 미호출", h.hasCalled("setObject"));
     }
 
     @Test
@@ -323,7 +321,7 @@ public class CharsetWrapperTest {
     }
 
     @Test
-    public void preparedStatement_setNString_toDb_변환() throws SQLException {
+    public void preparedStatement_setNString_변환없음() throws SQLException {
         RecordingHandler h = new RecordingHandler();
         PreparedStatement mockPs = createMock(PreparedStatement.class, h);
 
@@ -332,7 +330,7 @@ public class CharsetWrapperTest {
 
         String call = h.findCall("setNString");
         assertNotNull("setNString 호출", call);
-        assertTrue("toDb 변환값 포함", call.contains(DB_FORM));
+        assertTrue("유니코드 그대로 전달", call.contains(KOREAN));
     }
 
     @Test

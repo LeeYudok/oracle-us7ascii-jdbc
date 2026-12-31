@@ -1,6 +1,6 @@
 # Oracle US7ASCII JDBC Driver Wrapper
 
-Oracle DB 캐릭터셋이 **US7ASCII**인데 실제 데이터는 **EUC-KR(한글)**로 저장된 환경에서 발생하는 **한글 깨짐 문제**를 해결하는 JDBC 드라이버 래퍼입니다.
+Oracle DB 캐릭터셋이 **US7ASCII**인데 실제 데이터는 **MS949, EUC-KR, UTF-8, Shift_JIS, GBK** 같은 다른 문자셋으로 저장된 환경에서 발생하는 **한글 깨짐 문제**를 해결하는 JDBC 드라이버 래퍼입니다.
 
 > 은행 폐쇄망 등 레거시 Oracle 환경에서 검증된 라이브러리입니다. 132건 테스트, 에러율 0%.
 
@@ -14,6 +14,7 @@ Oracle DB 캐릭터셋이 **US7ASCII**인데 실제 데이터는 **EUC-KR(한글
 - [주요 기능](#주요-기능)
 - [다국어 지원 범위](#다국어-지원-범위)
 - [호환성](#호환성)
+- [문자셋 설정](#문자셋-설정-v004)
 - [빌드](#빌드)
 - [테스트](#테스트)
 - [DBeaver 설정](#dbeaver-설정)
@@ -45,8 +46,8 @@ JDBC 조회: ????  또는  ÇÑ±Û  (깨진 문자)
 └─────────────┘                        └──────────┘                        └──────────┘
 ```
 
-- **쓰기**: `setString("한글")` → EUC-KR 바이트로 변환 → `setAsciiStream()`으로 직접 전송
-- **읽기**: Oracle이 반환한 U+FFxx 문자 → 바이트 추출 → EUC-KR 디코딩 → `"한글"`
+- **쓰기**: `setString("한글")` → 설정한 문자셋의 바이트로 변환 → `setAsciiStream()`으로 직접 전송
+- **읽기**: Oracle이 반환한 U+FFxx 문자 → 바이트 추출 → 설정한 문자셋으로 디코딩 → `"한글"`
 
 ---
 
@@ -60,7 +61,7 @@ git clone https://github.com/leeyudok/oracle-us7ascii-jdbc.git
 cd oracle-us7ascii-jdbc
 mvn clean package
 
-# 산출물: target/oracle-us7ascii-jdbc-0.0.3.jar
+# 산출물: target/oracle-us7ascii-jdbc-0.0.4.jar
 ```
 
 ### 2단계: classpath에 추가
@@ -69,7 +70,7 @@ mvn clean package
 
 ```
 lib/
-├── oracle-us7ascii-jdbc-0.0.3.jar   ← 이 래퍼
+├── oracle-us7ascii-jdbc-0.0.4.jar   ← 이 래퍼
 └── ojdbc8-23.26.1.0.0.jar           ← Oracle JDBC (기존에 쓰던 것)
 ```
 
@@ -79,9 +80,9 @@ Maven 프로젝트라면:
 <dependency>
   <groupId>kr.doksam</groupId>
   <artifactId>oracle-us7ascii-jdbc</artifactId>
-  <version>0.0.3</version>
+  <version>0.0.4</version>
   <scope>system</scope>
-  <systemPath>${project.basedir}/lib/oracle-us7ascii-jdbc-0.0.3.jar</systemPath>
+  <systemPath>${project.basedir}/lib/oracle-us7ascii-jdbc-0.0.4.jar</systemPath>
 </dependency>
 ```
 
@@ -115,7 +116,7 @@ pstmt.setString(2, "홍길동");       // ← 기존 코드 그대로!
 pstmt.setString(3, "한글 메모");
 pstmt.executeUpdate();
 
-// SELECT — getString()이 자동으로 EUC-KR 복원
+// SELECT — getString()이 자동으로 복원
 Statement stmt = conn.createStatement();
 ResultSet rs = stmt.executeQuery("SELECT id, name, memo FROM charset_test");
 while (rs.next()) {
@@ -129,10 +130,10 @@ stmt.executeUpdate("INSERT INTO charset_test (id, name) VALUES (2, '김철수')"
 
 // CallableStatement (Stored Procedure)
 CallableStatement cstmt = conn.prepareCall("{call my_proc(?, ?)}");
-cstmt.setString(1, "한글입력");              // EUC-KR raw bytes 전송
+cstmt.setString(1, "한글입력");              // DB 문자셋 바이트로 전송
 cstmt.registerOutParameter(2, Types.VARCHAR);
 cstmt.execute();
-String result = cstmt.getString(2);          // EUC-KR 자동 복원
+String result = cstmt.getString(2);          // 자동 복원
 ```
 
 #### 테스트 테이블 DDL (예시)
@@ -152,7 +153,7 @@ CREATE TABLE charset_test (
 
 ### 1. PreparedStatement (파라미터 바인딩)
 
-`setString()` 호출 시 내부적으로 `setAsciiStream()`을 사용하여 Oracle JDBC의 캐릭터셋 변환을 우회하고, **EUC-KR raw bytes**를 DB에 직접 전송합니다.
+`setString()` 호출 시 내부적으로 `setAsciiStream()`을 사용하여 Oracle JDBC의 캐릭터셋 변환을 우회하고, **설정한 문자셋의 바이트**를 DB에 직접 전송합니다.
 
 ### 2. Statement (SQL 리터럴)
 
@@ -180,21 +181,21 @@ BEGIN EXECUTE IMMEDIATE 'COMMENT ON TABLE t IS ' || UTL_RAW.CAST_TO_VARCHAR2(HEX
 
 ### 4. CallableStatement (Stored Procedure)
 
-IN 파라미터(`setString`)는 `setAsciiStream` 우회, OUT 파라미터(`getString`)는 EUC-KR 역변환을 적용합니다.
+IN 파라미터(`setString`)는 `setAsciiStream` 우회, OUT 파라미터(`getString`)는 역변환을 적용합니다.
 
 ### 5. ResultSet (조회)
 
-DB에서 조회된 문자열을 Oracle JDBC의 US7ASCII 바이트 매핑(U+FFxx)에서 EUC-KR로 역변환하여 올바른 한글을 반환합니다.
+DB에서 조회된 문자열을 Oracle JDBC의 US7ASCII 바이트 매핑(U+FFxx)에서 설정한 문자셋으로 역변환하여 올바른 문자열을 반환합니다.
 
 ### 6. CLOB (대용량 텍스트)
 
-`getClob()`, `setClob()`, `getCharacterStream()`, `setCharacterStream()` 모두 자동 변환됩니다. VARCHAR2와 동일하게 EUC-KR 인코딩이 적용됩니다.
+`getClob()`, `setClob()`, `getCharacterStream()`, `setCharacterStream()` 모두 자동 변환됩니다. VARCHAR2와 같은 문자셋을 씁니다. CLOB의 위치와 길이는 Java 글자 기준이라 나눠 읽어도 글자가 잘리지 않습니다.
 
 ---
 
 ## 다국어 지원 범위
 
-EUC-KR(CP949) 인코딩이 지원하는 모든 문자를 왕복 변환합니다:
+기본값 MS949(CP949)가 지원하는 모든 문자를 왕복 변환합니다:
 
 | 문자 종류 | 예시 | 지원 |
 | --- | --- | :---: |
@@ -207,11 +208,9 @@ EUC-KR(CP949) 인코딩이 지원하는 모든 문자를 왕복 변환합니다:
 | 특수기호 | ㈜, ①②③, ㎏, ★☆, →← | O |
 | 전각 영숫자 | ＡＢＣ, ０１２ | O |
 | 박스 드로잉 | ┌─┐│└─┘ | O |
-| 라틴 악센트 (ÀÁÂÃ 등) | - | **X** (EUC-KR 한계) |
-| 이모지 | 😀 | **X** (EUC-KR 한계) |
-| 태국어/아랍어 등 | - | **X** (EUC-KR 한계) |
+| 라틴 악센트, 이모지, 태국어, 아랍어 등 | é 😀 ภ | `MS949`는 **X**, `UTF-8`은 O |
 
-> EUC-KR에 없는 문자는 인코딩 자체의 한계이며 라이브러리 버그가 아닙니다.
+> 저장할 수 있는 글자는 설정한 문자셋이 정합니다. 없는 글자를 저장하려 하면 오류가 납니다.
 
 ---
 
@@ -247,6 +246,31 @@ EUC-KR(CP949) 인코딩이 지원하는 모든 문자를 왕복 변환합니다:
 
 ---
 
+## 문자셋 설정 (v0.0.4)
+
+DB에 **실제로 저장된** 문자셋을 적습니다. 자바가 지원하고 ASCII와 호환되는 문자셋이면 모두 됩니다. 정하지 않으면 `MS949`입니다.
+
+| 순서 | 방법 | 예 |
+| :---: | --- | --- |
+| 1 | URL | `jdbc:oracle:us7ascii:charset=UTF-8:thin:@host:1521:SID` |
+| 2 | 접속 속성 | `us7ascii.charset=UTF-8` |
+| 3 | 시스템 속성 | `-Dus7ascii.charset=UTF-8` |
+
+앞의 것이 우선합니다. `UTF-16`처럼 영문까지 다른 바이트로 저장하는 문자셋은 접속할 때 오류가 납니다.
+
+문자셋에 없는 글자는 `?`로 저장하지 않고 오류를 냅니다. 예전처럼 `?`로 저장하려면 `us7ascii.unmappable=replace`(URL은 `unmappable=replace:`)를 줍니다.
+
+### 0.0.3에서 바뀐 점
+
+- 기본값이 `EUC-KR`에서 `MS949`로 바뀌었습니다. 자바의 `EUC-KR`은 한글 11,172자 중 2,350자만 저장해 `뷁`, `똠` 같은 글자를 `?`로 잃었습니다. 기존 EUC-KR 데이터는 그대로 읽힙니다.
+- 문자셋에 없는 글자를 저장하면 오류가 납니다.
+- `NVARCHAR2`, `NCHAR`, `NCLOB`을 변환하지 않습니다.
+- CLOB의 위치와 길이가 Java 글자 기준입니다.
+- 이 JAR와 ojdbc를 Tomcat의 `WEB-INF/lib`에 함께 넣어도 접속됩니다. 전에는 Oracle 드라이버를 찾지 못했습니다.
+- `ojdbc6`의 스크롤 커서로 읽거나 결과집합을 수정해도 한글이 깨지지 않습니다.
+
+---
+
 ## 빌드
 
 ```bash
@@ -258,9 +282,9 @@ mvn clean package -Pojdbc11    # ojdbc11로 전환
 산출물 (3개 JAR):
 
 ```text
-target/oracle-us7ascii-jdbc-0.0.3.jar          # 메인 라이브러리
-target/oracle-us7ascii-jdbc-0.0.3-sources.jar   # 소스
-target/oracle-us7ascii-jdbc-0.0.3-javadoc.jar   # JavaDoc
+target/oracle-us7ascii-jdbc-0.0.4.jar          # 메인 라이브러리
+target/oracle-us7ascii-jdbc-0.0.4-sources.jar   # 소스
+target/oracle-us7ascii-jdbc-0.0.4-javadoc.jar   # JavaDoc
 ```
 
 > 래퍼 JAR 자체는 동일합니다. 프로파일은 컴파일/테스트 시 classpath에 올릴 Oracle JDBC 드라이버를 선택합니다.
@@ -272,7 +296,7 @@ target/oracle-us7ascii-jdbc-0.0.3-javadoc.jar   # JavaDoc
 ### 단위 테스트 (Oracle 불필요)
 
 ```bash
-mvn test    # 70건 자동 실행
+mvn test    # 77건 자동 실행
 ```
 
 ### 통합 테스트 (Oracle DB 필요)
@@ -311,6 +335,9 @@ mvn test -Dtest=IntegrationTest
 # 다국어 테스트 (한자/가나/그리스/키릴/특수기호)
 mvn test -Dtest=MultilingualTest
 
+# 문자셋별 테스트 (MS949/EUC-KR/UTF-8/Shift_JIS/GBK/Big5/windows-1252)
+mvn test -Dtest=AnyCharsetDbTest
+
 # LOB 테스트 (CLOB/BLOB)
 mvn test -Dtest=LobTest
 
@@ -321,19 +348,21 @@ mvn test -Dtest=CharsetUtilsTest,CharsetDriverTest,CharsetWrapperTest,OracleConn
 mvn test -Dtest=SeedDataTest
 ```
 
-### 테스트 현황 (v0.0.3)
+### 테스트 현황 (v0.0.4)
 
 | 테스트 | 건수 | Oracle 필요 | 설명 |
 | --- | :---: | :---: | --- |
+| CharsetCodecTest | 6 | | 문자셋 설정, 한글 11,172자 왕복, 오류 처리 |
 | CharsetUtilsTest | 19 | | 인코딩 변환 유틸리티 |
 | CharsetWrapperTest | 38 | | Proxy 기반 래퍼 검증 |
-| CharsetDriverTest | 13 | | 드라이버 URL/메타데이터 |
+| CharsetDriverTest | 14 | | 드라이버 URL/메타데이터 |
 | IntegrationTest | 28 | O | CRUD, 배치, SP, COMMENT ON 왕복 변환 |
 | MultilingualTest | 23 | O | 한자/가나/그리스/키릴/특수기호 |
 | OracleConnectionTest | 2 | O | 직접/래핑 접속 |
 | LobTest | 8 | O | CLOB/BLOB 읽기/쓰기 |
+| AnyCharsetDbTest | 10 | O | 문자셋 7종의 저장 바이트, NVARCHAR2/NCLOB, CLOB 수정, OUT 값, 스크롤 커서 |
 | SeedDataTest | 1 | O | 검증용 시드 데이터 삽입 |
-| **합계** | **132** | | **0 failures (ojdbc8 / ojdbc10 / ojdbc11)** |
+| **합계** | **149** | | SeedDataTest를 뺀 148건 통과. DB 테스트는 Oracle Free 23(문자셋을 US7ASCII로 변경)에서 ojdbc6 11.2.0.4, ojdbc8 19.3, ojdbc8 23.26으로 실행 |
 
 ### 테스트 생성 DB 오브젝트
 
@@ -344,6 +373,7 @@ mvn test -Dtest=SeedDataTest
 | `CHARSET_TEST` | TABLE | IntegrationTest | CRUD 테스트용 |
 | `CHARSET_TEST_PROC` | PROCEDURE | IntegrationTest | IN/OUT 파라미터 한글 왕복 |
 | `CHARSET_TEST_FUNC` | FUNCTION | IntegrationTest | VARCHAR2 반환값 한글 |
+| `ANY_CHARSET` | TABLE | AnyCharsetDbTest | 문자셋별 검증 |
 | `ML_TEST` | TABLE | MultilingualTest | 다국어 문자 검증 |
 | `CHARSET_DEMO` | TABLE | SeedDataTest | 시드 데이터 (48행) |
 
@@ -355,6 +385,7 @@ SELECT * FROM charset_demo ORDER BY id;
 
 -- 정리 (필요 시)
 DROP TABLE charset_test PURGE;
+DROP TABLE any_charset PURGE;
 DROP TABLE ml_test PURGE;
 DROP TABLE charset_demo PURGE;
 DROP PROCEDURE charset_test_proc;
@@ -383,7 +414,7 @@ DBeaver에서도 이 래퍼를 사용하여 한글을 정상적으로 조회할 
 
 **라이브러리** 탭에서 **2개 JAR 모두** 추가합니다:
 
-- `oracle-us7ascii-jdbc-0.0.3.jar` (래퍼)
+- `oracle-us7ascii-jdbc-0.0.4.jar` (래퍼)
 - `ojdbc8-23.26.1.0.0.jar` (Oracle JDBC)
 
 > 래퍼 JAR만 넣으면 `ClassNotFoundException: oracle.jdbc.OracleDriver` 에러가 발생합니다. 반드시 2개 모두 추가하세요.
@@ -407,13 +438,14 @@ oracle-us7ascii-jdbc/
 │   ├── CharsetStatement.java        # Statement 래퍼 (SQL 리터럴 UTL_RAW 변환)
 │   ├── CharsetPreparedStatement.java# PS 래퍼 (setAsciiStream 우회)
 │   ├── CharsetCallableStatement.java# CS 래퍼 (SP IN/OUT 변환)
-│   ├── CharsetResultSet.java        # RS 래퍼 (getString EUC-KR 복원)
+│   ├── CharsetCodec.java            # 접속별 문자셋 변환기
+│   ├── CharsetResultSet.java        # RS 래퍼 (getString 복원)
 │   ├── CharsetClob.java             # CLOB 래퍼 (읽기/쓰기 변환)
 │   └── CharsetUtils.java           # 인코딩 변환 핵심 유틸리티
 └── src/test/java/kr/doksam/oracle/us7ascii/
     ├── CharsetUtilsTest.java        # 단위: 인코딩 변환 (19건)
     ├── CharsetWrapperTest.java      # 단위: 래퍼 검증 (38건)
-    ├── CharsetDriverTest.java      # 단위: 드라이버 URL (13건)
+    ├── CharsetDriverTest.java      # 단위: 드라이버 URL (14건)
     ├── IntegrationTest.java         # 통합: CRUD/SP/COMMENT ON (28건)
     ├── MultilingualTest.java        # 통합: 다국어 (23건)
     ├── LobTest.java                 # 통합: CLOB/BLOB (8건)
@@ -442,7 +474,9 @@ oracle-us7ascii-jdbc/
 
 ## 주의 사항
 
-- 이 드라이버는 `US7ASCII` DB에 `EUC-KR` 데이터를 저장하는 특수한 환경("US7ASCII Hack")을 위해 제작되었습니다.
-- EUC-KR에 포함되지 않는 문자(이모지, 태국어, 아랍어, 대부분의 라틴 악센트 문자 등)는 인코딩 변환 시 손실됩니다.
-- `NVARCHAR`, `NCHAR` 등 유니코드 전용 컬럼에 대해서는 테스트되지 않았습니다.
+- 이 드라이버는 `US7ASCII` DB에 다른 문자셋의 데이터를 저장하는 특수한 환경("US7ASCII Hack")을 위해 제작되었습니다.
+- 한 DB에는 한 문자셋만 씁니다. 이미 MS949로 저장된 DB를 UTF-8로 바꾸려면 기존 데이터를 먼저 변환해야 합니다. 저장된 문자셋을 자동으로 알아내지는 않습니다.
+- `UTF-8`은 한글 한 글자가 3바이트입니다. `VARCHAR2(20)`에 6자까지 들어갑니다.
+- `NVARCHAR2`, `NCHAR`, `NCLOB`은 유니코드라 변환하지 않습니다. 쓸 때는 `setNString()`, `setObject(.., Types.NVARCHAR)`, `N'...'`를 씁니다. `setString()`으로 쓰면 깨집니다.
+- `LENGTH`, `SUBSTR` 같은 Oracle 함수는 바이트를 셉니다. 글자 중간을 자르면 깨집니다.
 - Oracle JDBC thin 드라이버의 US7ASCII 바이트 매핑(byte 0x80+ → U+FF80+)은 ojdbc8/ojdbc10/ojdbc11 23.x에서 확인되었습니다. 다른 드라이버 버전에서는 ISO-8859-1 매핑(U+0080+)일 수 있으며, `toApp()`은 두 매핑 모두 지원합니다.
